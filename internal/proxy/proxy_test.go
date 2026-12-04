@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/renja-g/RiftRelay/internal/limiter"
+	"github.com/renja-g/RiftRelay/internal/metrics"
 	"github.com/renja-g/RiftRelay/internal/testutil"
 )
 
@@ -325,6 +326,52 @@ func TestProxyRetryUpdatesLimiterBeforeWaiting(t *testing.T) {
 			recorder := <-done
 			if got, want := recorder.Code, http.StatusNoContent; got != want {
 				t.Errorf("request %d status = %d, want %d", i+1, got, want)
+			}
+		}
+	})
+}
+
+func TestProxyRecordsTheLimitBehindARetried429(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, err := limiter.New(limiter.Config{
+			KeyCount:         1,
+			QueueCapacity:    2,
+			DefaultAppLimits: "20:1",
+		})
+		if err != nil {
+			t.Fatalf("limiter.New() error = %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		var attempts atomic.Int32
+		collector := metrics.NewCollector()
+		cfg := testutil.DummyConfig()
+		cfg.UpstreamTimeout = 0
+		handler := New(cfg, WithLimiter(l), WithMetrics(collector), WithBaseTransport(testutil.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return testutil.HTTPResponse(http.StatusTooManyRequests, "", http.Header{
+					"Retry-After":       []string{"3"},
+					"X-Rate-Limit-Type": []string{"method"},
+				}), nil
+			}
+			return testutil.HTTPResponse(http.StatusNoContent, "", nil), nil
+		})))
+
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/euw1/lol/league/v4/entries/RANKED_SOLO_5x5/GOLD/I", nil))
+		if got, want := recorder.Code, http.StatusNoContent; got != want {
+			t.Fatalf("status = %d, want %d after the retry", got, want)
+		}
+
+		scrape := httptest.NewRecorder()
+		collector.ServeHTTP(scrape, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		series := `{endpoint="lol/league/v4/entries/{queue}/{tier}/{division}",limit_type="method",region="euw1"}`
+		for _, want := range []string{
+			"riftrelay_upstream_retry_after_seconds_count" + series + " 1",
+			"riftrelay_upstream_retry_after_seconds_sum" + series + " 3",
+		} {
+			if !strings.Contains(scrape.Body.String(), want) {
+				t.Errorf("metrics missing %q", want)
 			}
 		}
 	})

@@ -44,6 +44,12 @@ Time requests spend waiting in the admission queue. Labels: `bucket`, `priority`
 
 Upstream responses from Riot. Labels: `code`, `region`, `endpoint`, `priority`. Watch `code="429"` specifically.
 
+### `riftrelay_upstream_retry_after_seconds` (histogram)
+
+The `Retry-After` of each upstream `429`, labeled with the limit Riot named in `X-Rate-Limit-Type`. Labels: `region`, `endpoint`, `limit_type`. It includes the `429`s RiftRelay retries before your client sees a response.
+
+`application` and `method` mean requests went past your key's limits; Riot can blacklist keys that do this routinely. `service` means Riot's service is shedding load from every application, regardless of your limits. `unspecified` covers `429`s without the header. A `429` without `Retry-After` is recorded as `0` because the limiter does not pause for it.
+
 ### `riftrelay_upstream_duration_seconds` (histogram)
 
 How long upstream calls take after admission. Separates queue wait (before the call) from upstream latency (during the call), so you can tell whether slowness is from rate limiting or from Riot.
@@ -67,6 +73,7 @@ Standard `go_*` and `process_*` collectors are registered.
 | `budget_id` | `default` or a configured budget ID | admission, queue wait |
 | `outcome` | `allowed`, `rejected_*`, `shutting_down` | admission |
 | `code` | HTTP status code | upstream responses |
+| `limit_type` | `application`, `method`, `service`, `unspecified` | upstream Retry-After |
 
 ## Useful PromQL
 
@@ -74,6 +81,12 @@ Upstream 429 rate (are you hitting Riot's limits?):
 
 ```text
 rate(riftrelay_upstream_responses_total{code="429"}[5m])
+```
+
+Upstream 429s by the limit that rejected them (are you overrunning your key, or is Riot shedding load?):
+
+```text
+sum by (limit_type) (rate(riftrelay_upstream_retry_after_seconds_count[5m]))
 ```
 
 Admission rejection rate:

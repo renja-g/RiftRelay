@@ -228,6 +228,9 @@ func observeResponse(o options, req *http.Request, resp *http.Response, recordDu
 	}
 
 	o.metrics.ObserveUpstream(resp.StatusCode, info.Region, info.Bucket, info.Priority)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		o.metrics.ObserveRateLimited(info.Region, info.Bucket, resp.Header)
+	}
 	if recordDuration {
 		o.metrics.ObserveUpstreamDuration(info.Region, info.Bucket, time.Since(info.StartedAt))
 	}
