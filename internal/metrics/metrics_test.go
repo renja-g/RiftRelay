@@ -34,3 +34,19 @@ func TestResponseRecorderExposesUnderlyingControllerCapabilities(t *testing.T) {
 		t.Fatal("underlying ResponseWriter was not flushed")
 	}
 }
+
+func TestRateLimitTypeKeepsOnlyDocumentedTypes(t *testing.T) {
+	t.Parallel()
+
+	for value, want := range map[string]string{
+		"method":         "method",
+		" Application ":  "application",
+		"SERVICE":        "service",
+		"":               "unspecified",
+		"something-else": "unspecified",
+	} {
+		if got := rateLimitType(value); got != want {
+			t.Errorf("rateLimitType(%q) = %q, want %q", value, got, want)
+		}
+	}
+}

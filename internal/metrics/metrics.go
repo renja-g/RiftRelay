@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/renja-g/RiftRelay/internal/httputil"
 	"github.com/renja-g/RiftRelay/internal/limiter"
 	"github.com/renja-g/RiftRelay/internal/router"
 )
@@ -24,6 +25,7 @@ type Collector struct {
 	requestDuration  *prometheus.HistogramVec
 	queueWaitSeconds *prometheus.HistogramVec
 	upstreamDuration *prometheus.HistogramVec
+	retryAfter       *prometheus.HistogramVec
 
 	handler http.Handler
 }
@@ -91,6 +93,11 @@ func NewCollector() *Collector {
 			Help:    "Upstream request duration in seconds",
 			Buckets: []float64{.01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120, 300},
 		}, []string{"region", "bucket"}),
+		retryAfter: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "riftrelay_upstream_retry_after_seconds",
+			Help:    "Retry-After of upstream 429 responses by the Riot limit that rejected them",
+			Buckets: []float64{0, 1, 2, 5, 10, 30, 60, 120, 600},
+		}, []string{"region", "endpoint", "limit_type"}),
 	}
 
 	registry.MustRegister(
@@ -102,6 +109,7 @@ func NewCollector() *Collector {
 		c.requestDuration,
 		c.queueWaitSeconds,
 		c.upstreamDuration,
+		c.retryAfter,
 	)
 
 	c.handler = promhttp.HandlerFor(registry, promhttp.HandlerOpts{
@@ -160,6 +168,24 @@ func (c *Collector) ObserveAdmissionResult(outcome, region, bucket, priority str
 // ObserveUpstream records upstream response metrics.
 func (c *Collector) ObserveUpstream(statusCode int, region, bucket, priority string) {
 	c.upstreamTotal.WithLabelValues(statusCodeStr(statusCode), region, endpointFromBucket(bucket), priority).Inc()
+}
+
+// ObserveRateLimited records an upstream 429 with the limit Riot names in
+// X-Rate-Limit-Type and the Retry-After it asks for. Without Retry-After the
+// limiter does not pause, so the observation is zero seconds.
+func (c *Collector) ObserveRateLimited(region, bucket string, header http.Header) {
+	retryAfter, _ := httputil.ParseRetryAfter(header.Get("Retry-After"))
+	c.retryAfter.WithLabelValues(region, endpointFromBucket(bucket), rateLimitType(header.Get("X-Rate-Limit-Type"))).Observe(retryAfter.Seconds())
+}
+
+// rateLimitType bounds the limit_type label to the types Riot documents.
+func rateLimitType(value string) string {
+	switch limitType := strings.ToLower(strings.TrimSpace(value)); limitType {
+	case "application", "method", "service":
+		return limitType
+	default:
+		return "unspecified"
+	}
 }
 
 // ObserveUpstreamDuration records upstream request duration with region and bucket labels.
