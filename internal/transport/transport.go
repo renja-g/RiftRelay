@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -67,10 +68,16 @@ func WithRequestTimeout(base http.RoundTripper, timeout time.Duration) http.Roun
 	})
 }
 
-// RetryObserver receives each retryable 429 response before its body is closed.
-type RetryObserver func(*http.Request, *http.Response)
+// RetryHooks keep a retried 429 inside the caller's admission control.
+type RetryHooks struct {
+	// Observe receives each retryable 429 response before the wait begins.
+	Observe func(*http.Request, *http.Response)
+	// Admit runs after the wait and must succeed before the request is sent again.
+	// When it fails, the 429 response is returned instead.
+	Admit func(*http.Request) error
+}
 
-func WithRetryAfter429(base http.RoundTripper, maxRetries int, observers ...RetryObserver) http.RoundTripper {
+func WithRetryAfter429(base http.RoundTripper, maxRetries int, hooks RetryHooks) http.RoundTripper {
 	if maxRetries <= 0 {
 		return base
 	}
@@ -100,35 +107,47 @@ func WithRetryAfter429(base http.RoundTripper, maxRetries int, observers ...Retr
 			if !ok {
 				return resp, nil
 			}
-			for _, observe := range observers {
-				if observe != nil {
-					observe(req, resp)
+			if hooks.Observe != nil {
+				hooks.Observe(req, resp)
+			}
+			if err := bufferBody(resp); err != nil {
+				return nil, err
+			}
+
+			if waitFor > 0 {
+				timer := time.NewTimer(waitFor)
+				select {
+				case <-timer.C:
+				case <-r.Context().Done():
+					timer.Stop()
+					return nil, r.Context().Err()
 				}
 			}
-
-			if resp.Body != nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-			}
-
-			if waitFor <= 0 {
-				continue
-			}
-
-			timer := time.NewTimer(waitFor)
-			select {
-			case <-timer.C:
-			case <-r.Context().Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
+			if hooks.Admit != nil {
+				if err := hooks.Admit(r); err != nil {
+					if ctxErr := r.Context().Err(); ctxErr != nil {
+						return nil, ctxErr
 					}
+					return resp, nil
 				}
-				return nil, r.Context().Err()
 			}
 		}
 	})
+}
+
+// bufferBody frees the upstream connection while the response waits to be
+// either discarded by a retry or returned when the retry is not admitted.
+func bufferBody(resp *http.Response) error {
+	if resp.Body == nil || resp.Body == http.NoBody {
+		return nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return fmt.Errorf("read 429 body: %w", err)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return nil
 }
 
 type cancelOnCloseBody struct {

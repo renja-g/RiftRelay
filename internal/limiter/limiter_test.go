@@ -557,63 +557,94 @@ func TestLimiterObserveRetryAfterBlocksUntilWindow(t *testing.T) {
 	})
 }
 
-func TestLimiterObserveSharedRetryAfterBlocksAllKeys(t *testing.T) {
-	for _, limitType := range []string{"service", ""} {
-		name := limitType
-		if name == "" {
-			name = "missing_type"
-		}
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				l, err := New(Config{
-					KeyCount:         2,
-					QueueCapacity:    2,
-					DefaultAppLimits: "20:1",
-				})
-				if err != nil {
-					t.Fatalf("New() error = %v", err)
-				}
-				defer func() { _ = l.Close() }()
-
-				bucket := "europe:riot/account/v1/accounts/me"
-				header := http.Header{"Retry-After": []string{"2"}}
-				if limitType != "" {
-					header.Set("X-Rate-Limit-Type", limitType)
-				}
-				l.Observe(Observation{
-					Region:     "europe",
-					Bucket:     bucket,
-					KeyIndex:   0,
-					StatusCode: http.StatusTooManyRequests,
-					Header:     header,
-				})
-				synctest.Wait()
-
-				done := make(chan error, 1)
-				go func() {
-					_, admitErr := l.Admit(context.Background(), Admission{
-						Region:     "europe",
-						Bucket:     bucket,
-						TokenIndex: intPtr(1),
-					})
-					done <- admitErr
-				}()
-				synctest.Wait()
-
-				select {
-				case err := <-done:
-					t.Fatalf("Admit() finished before shared Retry-After elapsed with %v", err)
-				default:
-				}
-
-				time.Sleep(2 * time.Second)
-				synctest.Wait()
-				if err := <-done; err != nil {
-					t.Fatalf("Admit() after shared Retry-After error = %v", err)
-				}
-			})
+func TestLimiterObserveServiceRetryAfterBlocksAllKeys(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, err := New(Config{
+			KeyCount:         2,
+			QueueCapacity:    2,
+			DefaultAppLimits: "20:1",
 		})
-	}
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		bucket := "europe:riot/account/v1/accounts/me"
+		l.Observe(Observation{
+			Region:     "europe",
+			Bucket:     bucket,
+			KeyIndex:   0,
+			StatusCode: http.StatusTooManyRequests,
+			Header: http.Header{
+				"Retry-After":       []string{"2"},
+				"X-Rate-Limit-Type": []string{"service"},
+			},
+		})
+		synctest.Wait()
+
+		done := make(chan error, 1)
+		go func() {
+			_, admitErr := l.Admit(context.Background(), Admission{
+				Region:     "europe",
+				Bucket:     bucket,
+				TokenIndex: intPtr(1),
+			})
+			done <- admitErr
+		}()
+		synctest.Wait()
+
+		select {
+		case err := <-done:
+			t.Fatalf("Admit() finished before shared Retry-After elapsed with %v", err)
+		default:
+		}
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if err := <-done; err != nil {
+			t.Fatalf("Admit() after shared Retry-After error = %v", err)
+		}
+	})
+}
+
+func TestLimiterObserveUntyped429KeepsAdmitting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, err := New(Config{
+			KeyCount:         1,
+			QueueCapacity:    2,
+			DefaultAppLimits: "20:1",
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		bucket := "euw1:lol/league/v4/entries/{queue}/{tier}/{division}"
+		l.Observe(Observation{
+			Region:     "euw1",
+			Bucket:     bucket,
+			KeyIndex:   0,
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": []string{"20"}},
+		})
+		synctest.Wait()
+
+		done := make(chan error, 1)
+		go func() {
+			_, admitErr := l.Admit(context.Background(), Admission{Region: "euw1", Bucket: bucket})
+			done <- admitErr
+		}()
+		synctest.Wait()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Admit() error = %v", err)
+			}
+		default:
+			t.Fatal("Admit() waited for the Retry-After of an untyped 429")
+		}
+	})
 }
 
 func intPtr(v int) *int {

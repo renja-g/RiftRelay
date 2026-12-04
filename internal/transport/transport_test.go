@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"testing"
@@ -77,7 +78,7 @@ func TestWithRetryAfter429(t *testing.T) {
 					}), nil
 				}
 				return testutil.HTTPResponse(http.StatusNoContent, "", nil), nil
-			}), 2)
+			}), 2, RetryHooks{})
 
 			done := make(chan error, 1)
 			go func() {
@@ -107,7 +108,7 @@ func TestWithRetryAfter429(t *testing.T) {
 				return testutil.HTTPResponse(http.StatusTooManyRequests, "", http.Header{
 					"Retry-After": []string{"10"},
 				}), nil
-			}), 2)
+			}), 2, RetryHooks{})
 
 			ctx, cancel := context.WithCancel(context.Background())
 			req := httptestRequest(t).Clone(ctx)
@@ -141,7 +142,7 @@ func TestWithRetryAfter429(t *testing.T) {
 				}), nil
 			}
 			return testutil.HTTPResponse(http.StatusNoContent, "", nil), nil
-		}), 1, func(req *http.Request, resp *http.Response) {
+		}), 1, RetryHooks{Observe: func(req *http.Request, resp *http.Response) {
 			if got, want := req.URL.String(), "https://example.invalid/test"; got != want {
 				t.Errorf("observer request URL = %q, want %q", got, want)
 			}
@@ -149,7 +150,7 @@ func TestWithRetryAfter429(t *testing.T) {
 				t.Errorf("observer status = %d, want %d", got, want)
 			}
 			observed++
-		})
+		}})
 
 		resp, err := rt.RoundTrip(httptestRequest(t))
 		if err != nil {
@@ -162,6 +163,73 @@ func TestWithRetryAfter429(t *testing.T) {
 		}
 		if got, want := observed, 1; got != want {
 			t.Errorf("observer calls = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("admits the retry only after the wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			var admittedAfter time.Duration
+			attempts := 0
+			rt := WithRetryAfter429(testutil.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+				attempts++
+				if attempts == 1 {
+					return testutil.HTTPResponse(http.StatusTooManyRequests, "", http.Header{
+						"Retry-After": []string{"20"},
+					}), nil
+				}
+				return testutil.HTTPResponse(http.StatusNoContent, "", nil), nil
+			}), 1, RetryHooks{Admit: func(*http.Request) error {
+				admittedAfter = time.Since(start)
+				return nil
+			}})
+
+			resp, err := rt.RoundTrip(httptestRequest(t))
+			if err != nil {
+				t.Fatalf("RoundTrip() error = %v", err)
+			}
+			defer resp.Body.Close()
+
+			if got, want := resp.StatusCode, http.StatusNoContent; got != want {
+				t.Errorf("status = %d, want %d", got, want)
+			}
+			if got, want := admittedAfter, 20*time.Second; got != want {
+				t.Errorf("retry admitted after %v, want %v", got, want)
+			}
+		})
+	})
+
+	t.Run("returns the 429 when the retry is not admitted", func(t *testing.T) {
+		t.Parallel()
+
+		attempts := 0
+		rt := WithRetryAfter429(testutil.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return testutil.HTTPResponse(http.StatusTooManyRequests, "busy", http.Header{
+				"Retry-After": []string{"0"},
+			}), nil
+		}), 2, RetryHooks{Admit: func(*http.Request) error {
+			return errors.New("queue full")
+		}})
+
+		resp, err := rt.RoundTrip(httptestRequest(t))
+		if err != nil {
+			t.Fatalf("RoundTrip() error = %v", err)
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll() error = %v", err)
+		}
+		if got, want := resp.StatusCode, http.StatusTooManyRequests; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if got, want := string(body), "busy"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+		if got, want := attempts, 1; got != want {
+			t.Errorf("attempts = %d, want %d", got, want)
 		}
 	})
 }

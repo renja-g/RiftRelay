@@ -376,3 +376,109 @@ func TestProxyRecordsTheLimitBehindARetried429(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyUntyped429RetriesOnlyTheRejectedRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, err := limiter.New(limiter.Config{
+			KeyCount:         1,
+			QueueCapacity:    2,
+			DefaultAppLimits: "20:1",
+		})
+		if err != nil {
+			t.Fatalf("limiter.New() error = %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		var attempts atomic.Int32
+		cfg := testutil.DummyConfig()
+		cfg.UpstreamTimeout = 0
+		handler := New(cfg, WithLimiter(l), WithBaseTransport(testutil.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return testutil.HTTPResponse(http.StatusTooManyRequests, "", http.Header{"Retry-After": []string{"20"}}), nil
+			}
+			return testutil.HTTPResponse(http.StatusNoContent, "", nil), nil
+		})))
+		path := "/euw1/lol/league/v4/entries/RANKED_SOLO_5x5/GOLD/I"
+
+		rejectedDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+			rejectedDone <- recorder
+		}()
+		synctest.Wait()
+
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if got, want := recorder.Code, http.StatusNoContent; got != want {
+			t.Fatalf("concurrent request status = %d, want %d", got, want)
+		}
+		select {
+		case recorder := <-rejectedDone:
+			t.Fatalf("rejected request completed before its Retry-After with status %d", recorder.Code)
+		default:
+		}
+
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if got, want := (<-rejectedDone).Code, http.StatusNoContent; got != want {
+			t.Fatalf("retried request status = %d, want %d", got, want)
+		}
+	})
+}
+
+func TestProxyRetryWaitsForAnAdmissionSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l, err := limiter.New(limiter.Config{
+			KeyCount:         1,
+			QueueCapacity:    2,
+			DefaultAppLimits: "2:10",
+		})
+		if err != nil {
+			t.Fatalf("limiter.New() error = %v", err)
+		}
+		defer func() { _ = l.Close() }()
+
+		var attempts atomic.Int32
+		cfg := testutil.DummyConfig()
+		cfg.UpstreamTimeout = 0
+		cfg.AdmissionTimeout = time.Minute
+		handler := New(cfg, WithLimiter(l), WithBaseTransport(testutil.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return testutil.HTTPResponse(http.StatusTooManyRequests, "", http.Header{"Retry-After": []string{"1"}}), nil
+			}
+			return testutil.HTTPResponse(http.StatusNoContent, "", nil), nil
+		})))
+		path := "/euw1/lol/league/v4/entries/RANKED_SOLO_5x5/GOLD/I"
+
+		start := time.Now()
+		retriedDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+			retriedDone <- recorder
+		}()
+		synctest.Wait()
+
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+		if got, want := recorder.Code, http.StatusNoContent; got != want {
+			t.Fatalf("second request status = %d, want %d", got, want)
+		}
+
+		time.Sleep(time.Until(start.Add(9 * time.Second)))
+		synctest.Wait()
+		if got, want := attempts.Load(), int32(2); got != want {
+			t.Fatalf("upstream attempts inside a full 2:10 window = %d, want %d", got, want)
+		}
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if got, want := (<-retriedDone).Code, http.StatusNoContent; got != want {
+			t.Fatalf("retried request status = %d, want %d", got, want)
+		}
+		if got, want := attempts.Load(), int32(3); got != want {
+			t.Fatalf("upstream attempts = %d, want %d", got, want)
+		}
+	})
+}

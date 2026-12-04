@@ -31,6 +31,8 @@ type admissionContext struct {
 	Priority  string
 	AuthMode  authMode
 	StartedAt time.Time
+	// Retry admits a retried request on the key the original was admitted to.
+	Retry limiter.Admission
 }
 
 type admissionContextKey struct{}
@@ -161,6 +163,13 @@ func admissionMiddleware(
 				Priority:  priority.String(),
 				AuthMode:  authMode,
 				StartedAt: time.Now(), // Captured after admission so upstream_duration excludes queue wait
+				Retry: limiter.Admission{
+					Region:     info.Region,
+					Bucket:     info.Bucket,
+					BudgetID:   budgetID,
+					Priority:   priority,
+					TokenIndex: &ticket.KeyIndex,
+				},
 			})
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

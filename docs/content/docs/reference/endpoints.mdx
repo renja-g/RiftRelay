@@ -58,7 +58,16 @@ Paths are matched to known Riot API route patterns for bucketing — `/lol/match
 
 RiftRelay reads the full upstream body before responding, so a stream Riot resets after sending headers becomes a `502` rather than a truncated success.
 
-RiftRelay retries upstream `429`s when Riot includes a valid `Retry-After` header. Each retryable response is reported to admission control before the wait begins, preventing concurrent requests from bypassing the same backoff window.
+RiftRelay retries upstream `429`s up to three times when Riot includes a valid `Retry-After` header. Each retry waits for `Retry-After`, then queues for admission again on the same key, so it counts against the same limits and rate budget as any other request. If admission rejects the retry, your app receives Riot's `429`.
+
+What else waits depends on `X-Rate-Limit-Type`:
+
+| `X-Rate-Limit-Type` | What waits for `Retry-After` |
+|---------------------|------------------------------|
+| `application` | Every request on that key in the region |
+| `method` | Every request on that key to that endpoint |
+| `service` | Every request in the region, on all keys |
+| missing | Only the rejected request; the service behind Riot's edge refused that request alone |
 
 ## Exposure recommendations
 

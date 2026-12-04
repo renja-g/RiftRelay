@@ -238,7 +238,9 @@ func (l *Limiter) handleObservation(
 	isRateLimited := obs.StatusCode == http.StatusTooManyRequests
 	applyMethodRetry := isRateLimited && limitType == "method"
 	applyAppRetry := isRateLimited && limitType == "application"
-	applyServiceRetry := isRateLimited && !applyMethodRetry && !applyAppRetry
+	// A 429 without X-Rate-Limit-Type comes from the service behind Riot's edge and only
+	// rejects that request, so the proxy retries it without pausing other traffic.
+	applyServiceRetry := isRateLimited && limitType == "service"
 
 	key := &keys[obs.KeyIndex]
 
@@ -248,8 +250,8 @@ func (l *Limiter) handleObservation(
 	key.app(obs.Region, now, l.cfg.AdditionalWindow).apply(appLimits, retryAfter, applyAppRetry, now, l.cfg.AdditionalWindow)
 	key.method(obs.Bucket).apply(methodLimits, retryAfter, applyMethodRetry, now, l.cfg.AdditionalWindow)
 	if applyServiceRetry {
-		// Service and untyped limits are shared across API keys. Without a service identifier
-		// in the response, conservatively pause all keys in the affected region.
+		// Service limits are shared across API keys. Without a service identifier in the
+		// response, conservatively pause all keys in the affected region.
 		for i := range keys {
 			keys[i].app(obs.Region, now, l.cfg.AdditionalWindow).apply(nil, retryAfter, true, now, l.cfg.AdditionalWindow)
 		}

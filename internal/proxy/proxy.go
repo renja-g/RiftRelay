@@ -74,8 +74,13 @@ func New(cfg config.Config, opts ...Option) http.Handler {
 	}
 
 	o.baseTransport = transport.WithRequestTimeout(o.baseTransport, cfg.UpstreamTimeout)
-	o.baseTransport = transport.WithRetryAfter429(o.baseTransport, 3, func(req *http.Request, resp *http.Response) {
-		observeResponse(o, req, resp, false)
+	o.baseTransport = transport.WithRetryAfter429(o.baseTransport, 3, transport.RetryHooks{
+		Observe: func(req *http.Request, resp *http.Response) {
+			observeResponse(o, req, resp, false)
+		},
+		Admit: func(req *http.Request) error {
+			return admitRetry(o, req)
+		},
 	})
 
 	rp := newReverseProxy(o)
@@ -203,6 +208,23 @@ func readBody(resp *http.Response) error {
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	return nil
+}
+
+// admitRetry queues a retried request on the key it was first admitted to, so
+// the retry counts against the same budget as every other upstream call.
+func admitRetry(o options, req *http.Request) error {
+	info, ok := admissionFromContext(req.Context())
+	if !ok || o.limiter == nil {
+		return nil
+	}
+	ctx := req.Context()
+	if o.admitTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, o.admitTimeout)
+		defer cancel()
+	}
+	_, err := o.limiter.Admit(ctx, info.Retry)
+	return err
 }
 
 func observeResponse(o options, req *http.Request, resp *http.Response, recordDuration bool) {
