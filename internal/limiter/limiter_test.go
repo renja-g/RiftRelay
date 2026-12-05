@@ -78,7 +78,7 @@ func TestLimiterPinnedOnlyKeySelection(t *testing.T) {
 	}
 	keys[0].app(region, now, 0).blockedUntil = now.Add(time.Minute)
 
-	gotIndex, gotReadyAt := l.pickKey(now, keys, region, bucket, PriorityNormal, nil, defaultBudgetID, 1)
+	gotIndex, gotReadyAt := l.pickKey(now, keys, region, bucket, serviceOf(bucket), PriorityNormal, nil, defaultBudgetID, 1)
 	if got, want := gotIndex, 0; got != want {
 		t.Fatalf("pickKey() unpinned index = %d, want %d", got, want)
 	}
@@ -87,7 +87,7 @@ func TestLimiterPinnedOnlyKeySelection(t *testing.T) {
 	}
 
 	pinnedIndex := 1
-	gotIndex, gotReadyAt = l.pickKey(now, keys, region, bucket, PriorityNormal, &pinnedIndex, defaultBudgetID, 1)
+	gotIndex, gotReadyAt = l.pickKey(now, keys, region, bucket, serviceOf(bucket), PriorityNormal, &pinnedIndex, defaultBudgetID, 1)
 	if got, want := gotIndex, pinnedIndex; got != want {
 		t.Fatalf("pickKey() pinned index = %d, want %d", got, want)
 	}
@@ -112,6 +112,7 @@ func BenchmarkLimiterPickKey(b *testing.B) {
 		keys[i].method(bucket)
 	}
 	pinnedIndex := 1
+	service := serviceOf(bucket)
 
 	benchmarks := []struct {
 		name       string
@@ -126,7 +127,7 @@ func BenchmarkLimiterPickKey(b *testing.B) {
 			var keyIndex int
 			var readyAt time.Time
 			for b.Loop() {
-				keyIndex, readyAt = l.pickKey(now, keys, region, bucket, PriorityNormal, benchmark.tokenIndex, defaultBudgetID, 1)
+				keyIndex, readyAt = l.pickKey(now, keys, region, bucket, service, PriorityNormal, benchmark.tokenIndex, defaultBudgetID, 1)
 			}
 			runtime.KeepAlive(keyIndex)
 			runtime.KeepAlive(readyAt)
@@ -613,6 +614,101 @@ func TestLimiterObserveSharedRetryAfterBlocksAllKeys(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestLimiterServiceRetryAfterPausesOnlyThatService(t *testing.T) {
+	for limitType, wantOtherServicePaused := range map[string]bool{
+		"service": false,
+		"server":  false,
+		"":        true,
+	} {
+		name := limitType
+		if name == "" {
+			name = "missing_type"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l, err := New(Config{
+					KeyCount:         2,
+					QueueCapacity:    2,
+					DefaultAppLimits: "20:1",
+				})
+				if err != nil {
+					t.Fatalf("New() error = %v", err)
+				}
+				defer func() { _ = l.Close() }()
+
+				header := http.Header{"Retry-After": []string{"2"}}
+				if limitType != "" {
+					header.Set("X-Rate-Limit-Type", limitType)
+				}
+				l.Observe(Observation{
+					Region:     "euw1",
+					Bucket:     "euw1:lol/league/v4/entries/{queue}/{tier}/{division}",
+					KeyIndex:   0,
+					StatusCode: http.StatusTooManyRequests,
+					Header:     header,
+				})
+				synctest.Wait()
+
+				admit := func(bucket string) <-chan error {
+					done := make(chan error, 1)
+					go func() {
+						_, admitErr := l.Admit(context.Background(), Admission{Region: "euw1", Bucket: bucket, TokenIndex: intPtr(1)})
+						done <- admitErr
+					}()
+					return done
+				}
+				sameService := admit("euw1:lol/league/v4/entries/by-puuid/{encryptedPUUID}")
+				otherService := admit("euw1:lol/summoner/v4/summoners/by-puuid/{encryptedPUUID}")
+				synctest.Wait()
+
+				select {
+				case err := <-sameService:
+					t.Fatalf("league-v4 Admit() finished before Retry-After with %v", err)
+				default:
+				}
+				select {
+				case err := <-otherService:
+					if wantOtherServicePaused {
+						t.Fatalf("summoner-v4 Admit() finished before Retry-After with %v", err)
+					}
+					if err != nil {
+						t.Fatalf("summoner-v4 Admit() error = %v", err)
+					}
+				default:
+					if !wantOtherServicePaused {
+						t.Fatal("summoner-v4 Admit() waited for another service's Retry-After")
+					}
+				}
+
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if err := <-sameService; err != nil {
+					t.Fatalf("league-v4 Admit() after Retry-After error = %v", err)
+				}
+				if wantOtherServicePaused {
+					if err := <-otherService; err != nil {
+						t.Fatalf("summoner-v4 Admit() after Retry-After error = %v", err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestServiceOf(t *testing.T) {
+	t.Parallel()
+
+	for bucket, want := range map[string]string{
+		"euw1:lol/league/v4/entries/{queue}/{tier}/{division}": "euw1:lol/league/v4",
+		"europe:riot/account/v1/accounts/me":                   "europe:riot/account/v1",
+		"euw1:lol/status/v4":                                   "euw1:lol/status/v4",
+	} {
+		if got := serviceOf(bucket); got != want {
+			t.Errorf("serviceOf(%q) = %q, want %q", bucket, got, want)
+		}
 	}
 }
 
