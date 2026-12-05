@@ -248,8 +248,8 @@ func (l *Limiter) handleObservation(
 	key.app(obs.Region, now, l.cfg.AdditionalWindow).apply(appLimits, retryAfter, applyAppRetry, now, l.cfg.AdditionalWindow)
 	key.method(obs.Bucket).apply(methodLimits, retryAfter, applyMethodRetry, now, l.cfg.AdditionalWindow)
 	if applyServiceRetry {
-		// Service and untyped limits are shared across API keys. Without a service identifier
-		// in the response, conservatively pause all keys in the affected region.
+		// Service, server and untyped limits are shared across API keys. Without a service
+		// identifier in the response, conservatively pause all keys in the affected region.
 		for i := range keys {
 			keys[i].app(obs.Region, now, l.cfg.AdditionalWindow).apply(nil, retryAfter, true, now, l.cfg.AdditionalWindow)
 		}

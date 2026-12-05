@@ -35,15 +35,16 @@ func TestResponseRecorderExposesUnderlyingControllerCapabilities(t *testing.T) {
 	}
 }
 
-func TestRateLimitTypeKeepsOnlyDocumentedTypes(t *testing.T) {
+func TestRateLimitTypeBoundsTheLabel(t *testing.T) {
 	t.Parallel()
 
 	for value, want := range map[string]string{
 		"method":         "method",
 		" Application ":  "application",
 		"SERVICE":        "service",
+		"server":         "server",
 		"":               "unspecified",
-		"something-else": "unspecified",
+		"something-else": "other",
 	} {
 		if got := rateLimitType(value); got != want {
 			t.Errorf("rateLimitType(%q) = %q, want %q", value, got, want)

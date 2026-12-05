@@ -558,7 +558,7 @@ func TestLimiterObserveRetryAfterBlocksUntilWindow(t *testing.T) {
 }
 
 func TestLimiterObserveSharedRetryAfterBlocksAllKeys(t *testing.T) {
-	for _, limitType := range []string{"service", ""} {
+	for _, limitType := range []string{"service", "server", ""} {
 		name := limitType
 		if name == "" {
 			name = "missing_type"

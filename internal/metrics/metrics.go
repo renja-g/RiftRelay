@@ -178,13 +178,16 @@ func (c *Collector) ObserveRateLimited(region, bucket string, header http.Header
 	c.retryAfter.WithLabelValues(region, endpointFromBucket(bucket), rateLimitType(header.Get("X-Rate-Limit-Type"))).Observe(retryAfter.Seconds())
 }
 
-// rateLimitType bounds the limit_type label to the types Riot documents.
+// rateLimitType bounds the limit_type label to the types Riot is known to send.
+// Riot sends "server" although its documentation does not list it.
 func rateLimitType(value string) string {
 	switch limitType := strings.ToLower(strings.TrimSpace(value)); limitType {
-	case "application", "method", "service":
+	case "application", "method", "service", "server":
 		return limitType
-	default:
+	case "":
 		return "unspecified"
+	default:
+		return "other"
 	}
 }
 
