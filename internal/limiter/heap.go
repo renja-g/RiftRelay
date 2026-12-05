@@ -8,6 +8,7 @@ import (
 type bucketQueue struct {
 	region    string
 	bucket    string
+	service   string
 	high      []*admitRequest
 	normal    []*admitRequest
 	wakeAt    time.Time

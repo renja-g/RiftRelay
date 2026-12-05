@@ -22,6 +22,10 @@ type Limiter struct {
 	closeCh   chan struct{}
 	doneCh    chan struct{}
 	closeOnce sync.Once
+
+	// serviceBlockedUntil holds service and server limit pauses by serviceOf key.
+	// Only the loop goroutine touches it.
+	serviceBlockedUntil map[string]time.Time
 }
 
 func New(cfg Config) (*Limiter, error) {
@@ -50,6 +54,8 @@ func New(cfg Config) (*Limiter, error) {
 		observeCh: make(chan Observation, 4096),
 		closeCh:   make(chan struct{}),
 		doneCh:    make(chan struct{}),
+
+		serviceBlockedUntil: make(map[string]time.Time),
 	}
 	go l.loop()
 
@@ -189,6 +195,7 @@ func (l *Limiter) handleAdmit(
 		bucket = &bucketQueue{
 			region:    req.admission.Region,
 			bucket:    req.admission.Bucket,
+			service:   serviceOf(req.admission.Bucket),
 			heapIndex: -1,
 		}
 		buckets[req.admission.Bucket] = bucket
@@ -197,7 +204,7 @@ func (l *Limiter) handleAdmit(
 
 	if bucket.depth() >= l.cfg.QueueCapacity {
 		now := l.cfg.Clock.Now()
-		_, earliest := l.pickKey(now, keys, bucket.region, bucket.bucket, req.admission.Priority, req.admission.TokenIndex, req.admission.BudgetID, req.budgetShare)
+		_, earliest := l.pickKey(now, keys, bucket.region, bucket.bucket, bucket.service, req.admission.Priority, req.admission.TokenIndex, req.admission.BudgetID, req.budgetShare)
 		req.resp <- admitResponse{
 			err: &RejectedError{
 				Reason:     "queue_full",
@@ -238,7 +245,10 @@ func (l *Limiter) handleObservation(
 	isRateLimited := obs.StatusCode == http.StatusTooManyRequests
 	applyMethodRetry := isRateLimited && limitType == "method"
 	applyAppRetry := isRateLimited && limitType == "application"
-	applyServiceRetry := isRateLimited && !applyMethodRetry && !applyAppRetry
+	// Riot does not document "server", but it behaves like a service limit: it holds every
+	// endpoint of one service in the region, for all applications, until a shared reset.
+	applyServiceRetry := isRateLimited && (limitType == "service" || limitType == "server")
+	applyRegionRetry := isRateLimited && !applyMethodRetry && !applyAppRetry && !applyServiceRetry
 
 	key := &keys[obs.KeyIndex]
 
@@ -247,9 +257,15 @@ func (l *Limiter) handleObservation(
 
 	key.app(obs.Region, now, l.cfg.AdditionalWindow).apply(appLimits, retryAfter, applyAppRetry, now, l.cfg.AdditionalWindow)
 	key.method(obs.Bucket).apply(methodLimits, retryAfter, applyMethodRetry, now, l.cfg.AdditionalWindow)
-	if applyServiceRetry {
-		// Service and untyped limits are shared across API keys. Without a service identifier
-		// in the response, conservatively pause all keys in the affected region.
+	if applyServiceRetry && retryAfter != nil {
+		service := serviceOf(obs.Bucket)
+		if retryAfter.After(l.serviceBlockedUntil[service]) {
+			l.serviceBlockedUntil[service] = *retryAfter
+		}
+	}
+	if applyRegionRetry {
+		// A 429 without a known limit type may come from anything shared across API keys,
+		// so conservatively pause all keys in the affected region.
 		for i := range keys {
 			keys[i].app(obs.Region, now, l.cfg.AdditionalWindow).apply(nil, retryAfter, true, now, l.cfg.AdditionalWindow)
 		}
@@ -305,7 +321,7 @@ func (l *Limiter) dispatch(bucket *bucketQueue, keys []keyState, wakeups *wakeHe
 		}
 
 		now := l.cfg.Clock.Now()
-		keyIndex, earliest := l.pickKey(now, keys, bucket.region, bucket.bucket, req.admission.Priority, req.admission.TokenIndex, req.admission.BudgetID, req.budgetShare)
+		keyIndex, earliest := l.pickKey(now, keys, bucket.region, bucket.bucket, bucket.service, req.admission.Priority, req.admission.TokenIndex, req.admission.BudgetID, req.budgetShare)
 		if keyIndex < 0 {
 			req.resp <- admitResponse{err: &RejectedError{Reason: "no_available_key", RetryAfter: time.Second}}
 			continue
@@ -362,6 +378,7 @@ func (l *Limiter) pickKey(
 	keys []keyState,
 	region string,
 	bucket string,
+	service string,
 	priority Priority,
 	forcedTokenIndex *int,
 	budgetID string,
@@ -385,6 +402,9 @@ func (l *Limiter) pickKey(
 		if methodAt.After(readyAt) {
 			readyAt = methodAt
 		}
+		if serviceAt := l.serviceBlockedUntil[service]; serviceAt.After(readyAt) {
+			readyAt = serviceAt
+		}
 
 		if bestIndex < 0 || readyAt.Before(bestAt) {
 			bestIndex = i
@@ -396,6 +416,16 @@ func (l *Limiter) pickKey(
 		return -1, now.Add(time.Second)
 	}
 	return bestIndex, bestAt
+}
+
+// serviceOf maps a bucket such as "euw1:lol/league/v4/entries/{queue}/{tier}/{division}"
+// to the service Riot limits as a whole, here "euw1:lol/league/v4".
+func serviceOf(bucket string) string {
+	segments := strings.SplitN(bucket, "/", 4)
+	if len(segments) < 4 {
+		return bucket
+	}
+	return strings.Join(segments[:3], "/")
 }
 
 func (cfg Config) budgetShare(id, bucket string) (float64, bool) {

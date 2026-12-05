@@ -48,7 +48,7 @@ Upstream responses from Riot. Labels: `code`, `region`, `endpoint`, `priority`. 
 
 The `Retry-After` of each upstream `429`, labeled with the limit Riot named in `X-Rate-Limit-Type`. Labels: `region`, `endpoint`, `limit_type`. It includes the `429`s RiftRelay retries before your client sees a response.
 
-`application` and `method` mean requests went past your key's limits; Riot can blacklist keys that do this routinely. `service` means Riot's service is shedding load from every application, regardless of your limits. `unspecified` covers `429`s without the header. A `429` without `Retry-After` is recorded as `0` because the limiter does not pause for it.
+`application` and `method` mean requests went past your key's limits; Riot can blacklist keys that do this routinely. `service` means Riot's service is shedding load from every application, regardless of your limits. `server` is not in Riot's documentation, but Riot sends it for a limit shared with other applications. Observed on `euw1` league entries, it rejected every request until a fixed per-minute reset, whatever rate the key itself sent. For both, RiftRelay pauses that service in that region on all keys, for example `lol/league/v4` on `euw1`, while other services keep running. `unspecified` covers `429`s without the header, and `other` any value Riot has not been seen to send. A `429` without `Retry-After` is recorded as `0` because the limiter does not pause for it.
 
 ### `riftrelay_upstream_duration_seconds` (histogram)
 
@@ -73,7 +73,7 @@ Standard `go_*` and `process_*` collectors are registered.
 | `budget_id` | `default` or a configured budget ID | admission, queue wait |
 | `outcome` | `allowed`, `rejected_*`, `shutting_down` | admission |
 | `code` | HTTP status code | upstream responses |
-| `limit_type` | `application`, `method`, `service`, `unspecified` | upstream Retry-After |
+| `limit_type` | `application`, `method`, `service`, `server`, `unspecified`, `other` | upstream Retry-After |
 
 ## Useful PromQL
 
