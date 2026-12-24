@@ -79,3 +79,7 @@ RiftRelay validates everything at startup and fails fast if:
 ## Internal HTTP server timeouts
 
 Some server timeouts (read header, read, write, idle) are intentionally not user-configurable. The write timeout is derived from `ADMISSION_TIMEOUT` + `UPSTREAM_TIMEOUT` + a safety buffer. When `UPSTREAM_TIMEOUT` is `0`, a default upstream budget is used internally for the calculation.
+
+## Upstream connection health
+
+RiftRelay sends all requests to a Riot host over a shared HTTP/2 connection. If nothing arrives on a connection for 5 seconds, RiftRelay pings it, and closes it when no answer comes within another 5 seconds. Requests waiting on that connection fail with `502`, and the next request opens a new one. These timeouts are not user-configurable.
