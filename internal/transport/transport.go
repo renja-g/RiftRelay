@@ -21,6 +21,13 @@ const (
 	defaultTLSHandshakeTimeout   = 10 * time.Second
 	defaultExpectContinueTimeout = 1 * time.Second
 	defaultResponseHeaderTimeout = 15 * time.Second
+
+	// Requests to a Riot host share one HTTP/2 connection. When that connection
+	// dies silently, Go keeps sending requests on it until the kernel gives up
+	// on the TCP connection, about 15 minutes on Linux. A ping closes it instead,
+	// before the response header timeout of the requests waiting on it.
+	defaultHTTP2SendPingTimeout = 5 * time.Second
+	defaultHTTP2PingTimeout     = 5 * time.Second
 )
 
 func New() *http.Transport {
@@ -40,6 +47,10 @@ func New() *http.Transport {
 		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
 		ExpectContinueTimeout: defaultExpectContinueTimeout,
 		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: defaultHTTP2SendPingTimeout,
+			PingTimeout:     defaultHTTP2PingTimeout,
+		},
 	}
 }
 
