@@ -476,8 +476,21 @@ func TestLimiterBudgetFIFOInterleave(t *testing.T) {
 	if out := <-defaultReq.resp; out.err != nil {
 		t.Fatalf("default response error = %v", out.err)
 	}
-	if out := <-workerReq.resp; out.err != nil {
-		t.Fatalf("worker response error = %v", out.err)
+	select {
+	case out := <-workerReq.resp:
+		t.Fatalf("worker admitted in the same shared slot as default: %#v", out)
+	default:
+	}
+
+	clock.now = now.Add(2 * time.Second)
+	l.dispatch(bucket, keys, &wakeups)
+	select {
+	case out := <-workerReq.resp:
+		if out.err != nil {
+			t.Fatalf("worker response error = %v", out.err)
+		}
+	default:
+		t.Fatal("worker not admitted in the next shared slot")
 	}
 }
 

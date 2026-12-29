@@ -21,9 +21,20 @@ func (w *limitWindow) rollover(now time.Time) {
 	w.locallyReset = true
 }
 
+func (w *limitWindow) nextSlot(now, lastGranted time.Time, remaining int) time.Time {
+	if remaining <= 0 {
+		return w.resetAt
+	}
+	if lastGranted.IsZero() {
+		return now
+	}
+	return lastGranted.Add(w.resetAt.Sub(now) / time.Duration(remaining+1))
+}
+
 type rateState struct {
 	windows       []limitWindow
 	blockedUntil  time.Time
+	lastGranted   time.Time // Across all budgets sharing these windows.
 	defaultPacing pacingState
 	pacing        map[string]*pacingState
 }
@@ -63,24 +74,14 @@ func (s *rateState) nextAllowed(now time.Time, budgetID string, share float64, b
 			continue
 		}
 
-		pacingWindow := pacing.windowFor(*w, now)
-		requestsLeft := effectiveLimit(w.limit, share) - pacingWindow.used
-		if requestsLeft <= 0 {
-			if w.resetAt.After(next) {
-				next = w.resetAt
-			}
-			continue
+		// Pace the shared allowance as well as the individual budget. Imported
+		// counts and grants to other budgets reduce only the shared allowance.
+		if slot := w.nextSlot(now, s.lastGranted, w.limit-w.used); slot.After(next) {
+			next = slot
 		}
-
-		pacedAt := now
-		if !pacing.lastGranted.IsZero() {
-			nextSlot := pacing.lastGranted.Add(w.resetAt.Sub(now) / time.Duration(requestsLeft+1))
-			if nextSlot.After(pacedAt) {
-				pacedAt = nextSlot
-			}
-		}
-		if pacedAt.After(next) {
-			next = pacedAt
+		requestsLeft := effectiveLimit(w.limit, share) - pacing.windowFor(*w, now).used
+		if slot := w.nextSlot(now, pacing.lastGranted, requestsLeft); slot.After(next) {
+			next = slot
 		}
 	}
 
@@ -109,6 +110,7 @@ func (s *rateState) consume(now time.Time, budgetID string) bool {
 		w.used++
 		pacing.windowFor(*w, now).used++
 	}
+	s.lastGranted = now
 	pacing.lastGranted = now
 	return true
 }
@@ -167,6 +169,9 @@ func (s *rateState) apply(
 	}
 	if seenCount {
 		// We do not know exact prior request timestamps, but anchoring at "now" avoids instant bursts.
+		if s.lastGranted.IsZero() {
+			s.lastGranted = now
+		}
 		if s.defaultPacing.lastGranted.IsZero() {
 			s.defaultPacing.lastGranted = now
 		}

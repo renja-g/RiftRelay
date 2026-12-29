@@ -41,6 +41,25 @@ func TestRateStateNextAllowed(t *testing.T) {
 		}
 	})
 
+	t.Run("paces all budgets against imported usage", func(t *testing.T) {
+		t.Parallel()
+
+		state := rateState{}
+		state.apply([]parsedWindow{{limit: 10, count: 8, window: 12 * time.Second}}, nil, false, now, 0)
+
+		// Two grants remain, so leave three gaps between the observation and reset.
+		want := now.Add(4 * time.Second)
+		if got := state.nextAllowed(now, "", 1, false); !got.Equal(want) {
+			t.Fatalf("default nextAllowed() = %v, want %v", got, want)
+		}
+		if got := state.nextAllowed(now, "worker", 0.5, false); !got.Equal(want) {
+			t.Fatalf("worker nextAllowed() = %v, want %v", got, want)
+		}
+		if got := state.nextAllowed(now, "worker", 0.5, true); !got.Equal(now) {
+			t.Fatalf("nextAllowed() with bypass = %v, want %v", got, now)
+		}
+	})
+
 	t.Run("budget share uses full limit, not shared used", func(t *testing.T) {
 		t.Parallel()
 
@@ -143,6 +162,9 @@ func TestRateStateConsumeAndApply(t *testing.T) {
 		}
 		if !state.defaultPacing.lastGranted.IsZero() {
 			t.Fatal("default lastGranted is set, want only worker pacing updated")
+		}
+		if got, want := state.nextAllowed(now, "", 1, false), now.Add(100*time.Millisecond); !got.Equal(want) {
+			t.Fatalf("default nextAllowed() after worker grant = %v, want %v", got, want)
 		}
 	})
 
